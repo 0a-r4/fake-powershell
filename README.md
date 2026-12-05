@@ -17,12 +17,19 @@ Run PowerShell commands right from Roblox Studio's Script Editor. It's literally
 ## Installation & Usage
 
 1. **Install the Plugin**
-   Move `powershell-plugin.rbxmx` into your Roblox Studio local plugins folder (`%localappdata%\Roblox\Plugins`).
-   *(You can also open this folder directly in Roblox Studio via **Plugins > Plugins Folder**.)*
-   *Alternatively, drag and drop `powershell-plugin.rbxmx` into Roblox Studio, right-click the object in the Explorer, and select **Save / Export > Save as Local Plugin**.*
+   Move `powershell-plugin.rbxmx` into your Roblox Studio local plugins folder:
+```text
+   %localappdata%\Roblox\Plugins
+```
+   You can also open this folder directly in Roblox Studio via **Plugins > Plugins Folder**.
+   
+   Alternatively, drag and drop `powershell-plugin.rbxmx` into Roblox Studio, right-click the object in the Explorer, and select **Save / Export > Save as Local Plugin**.
 
 2. **Start the Local Server**
-   Open a terminal in the project directory and run `python src/server.py`.
+   Open a terminal in the project directory and run:
+```
+python src/server.py
+```
 
 3. **Enable HTTP Requests**
    Open a place in Roblox Studio, go to **Home > Game Settings > Security**, and turn on **Allow HTTP Requests**.
