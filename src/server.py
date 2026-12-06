@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 HOST = "127.0.0.1"
 PORT = 41920
 AUTH_TOKEN = "roblox-ps-bridge"
-COMMAND_TIMEOUT = 10
+COMMAND_TIMEOUT = 60
 
 _cwd_lock = threading.Lock()
 _current_cwd = os.getcwd()
@@ -175,13 +175,15 @@ def start_powershell_job(command: str) -> tuple[str, str]:
 
     proc = _build_ps_process(command, marker, working_dir)
 
+    cond = threading.Condition()
     job = {
-        "lock": threading.Lock(),
+        "cond": cond,
         "output_lines": [],
         "stderr_chunks": [],
         "done": False,
         "cwd": working_dir,
         "finished_at": None,
+        "seq": 0,
     }
     with _jobs_lock:
         now = time.time()
@@ -200,17 +202,23 @@ def start_powershell_job(command: str) -> tuple[str, str]:
                 if new_path and os.path.isdir(new_path):
                     with _cwd_lock:
                         _current_cwd = new_path
-                    with job["lock"]:
+                    with cond:
                         job["cwd"] = new_path
+                        job["seq"] += 1
+                        cond.notify_all()
             else:
-                with job["lock"]:
+                with cond:
                     job["output_lines"].append(line)
+                    job["seq"] += 1
+                    cond.notify_all()
 
     def read_stderr() -> None:
         assert proc.stderr is not None
         for raw_chunk in iter(proc.stderr.readline, b""):
-            with job["lock"]:
+            with cond:
                 job["stderr_chunks"].append(raw_chunk)
+                job["seq"] += 1
+                cond.notify_all()
 
     def monitor_job() -> None:
         t_out = threading.Thread(target=read_stdout, daemon=True)
@@ -223,32 +231,39 @@ def start_powershell_job(command: str) -> tuple[str, str]:
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
             proc.wait()
-            with job["lock"]:
+            with cond:
                 job["output_lines"].append(
                     f"[Timeout] Command execution exceeded {COMMAND_TIMEOUT} seconds and was terminated. "
                     "(Check for an infinite loop or a command waiting for user input.)"
                 )
+                job["seq"] += 1
+                cond.notify_all()
 
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
 
         with _cwd_lock:
             latest_cwd = _current_cwd
-        with job["lock"]:
+        with cond:
             job["cwd"] = latest_cwd
             job["done"] = True
             job["finished_at"] = time.time()
+            job["seq"] += 1
+            cond.notify_all()
 
     threading.Thread(target=monitor_job, daemon=True).start()
     return job_id, working_dir
 
 
-def get_job_status(job_id: str) -> dict | None:
+def get_job_status(job_id: str, since: int | None = None, wait_timeout: float = 0.0) -> dict | None:
     with _jobs_lock:
         job = _jobs.get(job_id)
     if not job:
         return None
-    with job["lock"]:
+    cond = job["cond"]
+    with cond:
+        if wait_timeout > 0 and since is not None and not job["done"] and job["seq"] == since:
+            cond.wait_for(lambda: job["done"] or job["seq"] != since, timeout=wait_timeout)
         output_text = "\n".join(job["output_lines"]).strip()
         raw_err = b"".join(job["stderr_chunks"])
         stderr_text = clean_clixml(decode_bytes(raw_err).strip())
@@ -257,6 +272,31 @@ def get_job_status(job_id: str) -> dict | None:
             "error": stderr_text if stderr_text else None,
             "done": job["done"],
             "cwd": job["cwd"],
+            "seq": job["seq"],
+        }
+
+
+def wait_job_initial(job_id: str, timeout: float = 0.08) -> dict | None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if not job:
+        return None
+    cond = job["cond"]
+    with cond:
+        if not job["done"]:
+            cond.wait_for(lambda: job["done"], timeout=timeout)
+        if not job["done"]:
+            return None
+        output_text = "\n".join(job["output_lines"]).strip()
+        raw_err = b"".join(job["stderr_chunks"])
+        stderr_text = clean_clixml(decode_bytes(raw_err).strip())
+        return {
+            "job_id": job_id,
+            "done": True,
+            "output": output_text,
+            "error": stderr_text if stderr_text else None,
+            "cwd": job["cwd"],
+            "seq": job["seq"],
         }
 
 
@@ -287,7 +327,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not job_id:
                 self._send_json(400, {"error": "Missing 'id' query parameter"})
                 return
-            status = get_job_status(job_id)
+            since_raw = (qs.get("since") or [None])[0]
+            since: int | None = None
+            if since_raw is not None:
+                try:
+                    since = int(since_raw)
+                except ValueError:
+                    since = None
+            wait_timeout = 1.0 if since is not None else 0.0
+            status = get_job_status(job_id, since=since, wait_timeout=wait_timeout)
             if not status:
                 self._send_json(404, {"error": "Job not found"})
                 return
@@ -326,7 +374,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         try:
             if data.get("async") is True:
                 job_id, cwd = start_powershell_job(command)
-                self._send_json(200, {"job_id": job_id, "cwd": cwd})
+                immediate = wait_job_initial(job_id, timeout=0.08)
+                if immediate is not None:
+                    self._send_json(200, immediate)
+                else:
+                    self._send_json(200, {"job_id": job_id, "done": False, "cwd": cwd})
             else:
                 output, error, latest_cwd = run_powershell(command)
                 self._send_json(200, {"output": output, "error": error, "cwd": latest_cwd})

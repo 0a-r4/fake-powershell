@@ -7,11 +7,13 @@ local EXEC_URL = BASE_URL .. "/exec"
 local POLL_URL = BASE_URL .. "/poll?id="
 local PING_URL = BASE_URL .. "/ping"
 local AUTH_TOKEN = "roblox-ps-bridge"
-local POLL_INTERVAL = 0.15
+local POLL_INTERVAL = 0.02
+local MIN_RENDER_INTERVAL = 0.05
 
 local SCRIPT_NAME = "PowerShell_Terminal"
 local PROMPT_PREFIX = "--> "
 local DEFAULT_CWD = "C:\\WINDOWS\\System32"
+local MAX_TERMINAL_LINES = 400
 
 local isUpdating = false
 local isExecuting = false
@@ -59,18 +61,66 @@ local function extractCommandFromLine(line: string): (boolean, string)
 	return true, trim(afterArrow)
 end
 
+local function trimTerminalLines(source: string, maxLines: number): string
+	if maxLines <= 0 or source == "" then
+		return source
+	end
+
+	local lines = string.split(source, "\n")
+	if #lines <= maxLines then
+		return source
+	end
+
+	local cutIndex = #lines - maxLines + 1
+	local inBlockComment = false
+	for i = 1, cutIndex - 1 do
+		if lines[i] == "--[[" then
+			inBlockComment = true
+		elseif lines[i] == "]]" then
+			inBlockComment = false
+		end
+	end
+
+	while cutIndex <= #lines do
+		if inBlockComment then
+			if lines[cutIndex] == "]]" then
+				inBlockComment = false
+				cutIndex += 1
+			elseif (#lines - cutIndex + 1) >= maxLines and cutIndex < #lines then
+				cutIndex += 1
+			else
+				break
+			end
+		else
+			break
+		end
+	end
+
+	local resultLines: { string } = {}
+	if inBlockComment then
+		table.insert(resultLines, "--[[")
+	end
+	for i = cutIndex, #lines do
+		table.insert(resultLines, lines[i])
+	end
+
+	return table.concat(resultLines, "\n")
+end
+
 local function setSourceAfterBase(targetScript: Script, baseSource: string, tailText: string)
 	isUpdating = true
 
 	local ok, err = pcall(function()
 		ScriptEditorService:UpdateSourceAsync(targetScript, function(): string
+			local combined: string
 			if baseSource == "" then
-				return tailText
+				combined = tailText
+			elseif tailText == "" then
+				combined = baseSource
+			else
+				combined = baseSource .. "\n" .. tailText
 			end
-			if tailText == "" then
-				return baseSource
-			end
-			return baseSource .. "\n" .. tailText
+			return trimTerminalLines(combined, MAX_TERMINAL_LINES)
 		end)
 	end)
 
@@ -114,7 +164,7 @@ local function appendToTerminal(targetScript: Script, textToAppend: string)
 			normalized = normalized:gsub("[%s\n]+$", "")
 
 			if normalized == "" then
-				return textToAppend
+				return trimTerminalLines(textToAppend, MAX_TERMINAL_LINES)
 			end
 
 			local lines = string.split(normalized, "\n")
@@ -130,7 +180,7 @@ local function appendToTerminal(targetScript: Script, textToAppend: string)
 				normalized = table.concat(lines, "\n")
 			end
 
-			return normalized .. "\n" .. textToAppend
+			return trimTerminalLines(normalized .. "\n" .. textToAppend, MAX_TERMINAL_LINES)
 		end)
 	end)
 
@@ -277,15 +327,36 @@ local function executeCommandAsync(targetScript: Script, document: ScriptDocumen
 			return
 		end
 
-		local jobId = (startData :: { [string]: unknown }).job_id :: string
+		local startMap = startData :: { [string]: unknown }
+		if type(startMap.cwd) == "string" and startMap.cwd ~= "" then
+			currentCwd = startMap.cwd
+		end
+
+		if startMap.done == true then
+			local immediateContent = buildContent(startMap.output, startMap.error)
+			if immediateContent == "" then
+				setSourceAfterBase(targetScript, baseSource, getPrompt())
+			else
+				setSourceAfterBase(
+					targetScript,
+					baseSource,
+					"--[[\n" .. escapeBlockComment(immediateContent) .. "\n]]\n" .. getPrompt()
+				)
+			end
+			moveCursorToEnd(document)
+			isExecuting = false
+			return
+		end
+
+		local jobId = startMap.job_id :: string
 		local lastRenderedContent: string? = nil
+		local lastRenderTime = 0
+		local lastSeq = 0
 
 		while true do
-			task.wait(POLL_INTERVAL)
-
 			local pollOk, pollResOrErr = pcall(function(): HttpResponse
 				return HttpService:RequestAsync({
-					Url = POLL_URL .. HttpService:UrlEncode(jobId),
+					Url = POLL_URL .. HttpService:UrlEncode(jobId) .. "&since=" .. tostring(lastSeq),
 					Method = "GET",
 					Headers = {
 						["X-Auth-Token"] = AUTH_TOKEN,
@@ -316,12 +387,16 @@ local function executeCommandAsync(targetScript: Script, document: ScriptDocumen
 				return HttpService:JSONDecode(pollResp.Body)
 			end)
 			if not pDecodeOk or type(pData) ~= "table" then
+				task.wait(POLL_INTERVAL)
 				continue
 			end
 
 			local pMap = pData :: { [string]: unknown }
 			if type(pMap.cwd) == "string" and pMap.cwd ~= "" then
 				currentCwd = pMap.cwd
+			end
+			if type(pMap.seq) == "number" then
+				lastSeq = pMap.seq
 			end
 
 			local content = buildContent(pMap.output, pMap.error)
@@ -339,14 +414,20 @@ local function executeCommandAsync(targetScript: Script, document: ScriptDocumen
 				end
 				break
 			elseif content ~= "" and content ~= lastRenderedContent then
-				lastRenderedContent = content
-				setSourceAfterBase(
-					targetScript,
-					baseSource,
-					"--[[\n" .. escapeBlockComment(content) .. "\n]]"
-				)
-				moveCursorToEnd(document)
+				local now = os.clock()
+				if now - lastRenderTime >= MIN_RENDER_INTERVAL then
+					lastRenderedContent = content
+					lastRenderTime = now
+					setSourceAfterBase(
+						targetScript,
+						baseSource,
+						"--[[\n" .. escapeBlockComment(content) .. "\n]]"
+					)
+					moveCursorToEnd(document)
+				end
 			end
+
+			task.wait(POLL_INTERVAL)
 		end
 
 		moveCursorToEnd(document)
